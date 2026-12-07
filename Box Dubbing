@@ -1,0 +1,468 @@
+#!/bin/bash#!/bin/bash
+# Mi Box Canlı Çeviri - tüm proje dosyalarını oluşturur. Kullanım: bash MiBoxGemini-setup.sh
+set -e
+cat > "settings.gradle.kts" <<'__EOF_1__'
+pluginManagement {
+    repositories { google(); mavenCentral(); gradlePluginPortal() }
+}
+dependencyResolutionManagement {
+    repositories { google(); mavenCentral() }
+}
+rootProject.name = "MiBoxGemini"
+include(":app")
+__EOF_1__
+cat > "build.gradle.kts" <<'__EOF_2__'
+plugins {
+    id("com.android.application") version "8.5.0" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+__EOF_2__
+cat > "gradle.properties" <<'__EOF_3__'
+android.useAndroidX=true
+org.gradle.jvmargs=-Xmx2g
+__EOF_3__
+mkdir -p ".github/workflows"
+cat > ".github/workflows/build.yml" <<'__EOF_4__'
+name: APK Derle
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiBoxGemini-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+__EOF_4__
+mkdir -p "app/src/main/res/xml" "app/src/main/java/com/example/miboxgemini"
+cat > "app/build.gradle.kts" <<'__EOF_5__'
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.example.miboxgemini"
+    compileSdk = 34
+    defaultConfig {
+        applicationId = "com.example.miboxgemini"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}
+__EOF_5__
+cat > "app/src/main/AndroidManifest.xml" <<'__EOF_6__'
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <application
+        android:label="Mi Box Çeviri"
+        android:icon="@android:drawable/ic_btn_speak_now"
+        android:banner="@android:drawable/ic_btn_speak_now"
+        android:theme="@android:style/Theme.Material.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".ControlService"
+            android:exported="false"
+            android:label="Mi Box Çeviri Kontrol"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+    </application>
+</manifest>
+__EOF_6__
+cat > "app/src/main/res/xml/accessibility_config.xml" <<'__EOF_7__'
+<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:canRequestFilterKeyEvents="true"
+    android:accessibilityFlags="flagRequestFilterKeyEvents"
+    android:notificationTimeout="100" />
+__EOF_7__
+cat > "app/src/main/java/com/example/miboxgemini/MainActivity.kt" <<'__EOF_8__'
+package com.example.miboxgemini
+
+import android.Manifest
+import android.app.Activity
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.KeyEvent
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+
+class MainActivity : Activity() {
+    private lateinit var prefs: SharedPreferences
+    private lateinit var keyField: EditText
+    private lateinit var modelField: EditText
+    private lateinit var langField: EditText
+    private lateinit var status: TextView
+    private var learning = false
+
+    override fun onCreate(b: Bundle?) {
+        super.onCreate(b)
+        prefs = getSharedPreferences("cfg", MODE_PRIVATE)
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(100, 50, 100, 50)
+            setBackgroundColor(Color.parseColor("#121212"))
+        }
+        fun label(t: String, size: Float = 18f) = TextView(this).apply {
+            text = t; textSize = size; setTextColor(Color.WHITE)
+        }
+        fun btn(t: String, onClick: () -> Unit) = Button(this).apply {
+            text = t; isFocusable = true; setOnClickListener { onClick() }
+        }
+
+        root.addView(label("Mi Box Canlı Çeviri (Gemini Live Translate)", 30f))
+        root.addView(label("1) Gemini API anahtarı"))
+        keyField = EditText(this).apply {
+            setText(prefs.getString("key", ""))
+            setTextColor(Color.WHITE); setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT
+            hint = "AIza..."
+        }
+        root.addView(keyField)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(btn("Anahtar al (AI Studio)") { openStudio() })
+        row.addView(btn("Panodan yapıştır") { paste() })
+        row.addView(btn("Kaydet") { save() })
+        root.addView(row)
+
+        root.addView(label("2) Model adı ve hedef dil kodu (tr, en, de, fr, es...)"))
+        modelField = EditText(this).apply {
+            setText(prefs.getString("model", DEFAULT_MODEL))
+            setTextColor(Color.WHITE); setSingleLine()
+        }
+        root.addView(modelField)
+        langField = EditText(this).apply {
+            setText(prefs.getString("lang", "tr"))
+            setTextColor(Color.WHITE); setSingleLine()
+        }
+        root.addView(langField)
+
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(btn("3) Erişilebilirliği aç") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        row2.addView(btn("4) Kumanda tuşu ata") {
+            learning = true
+            status.text = "Şimdi kumandada atamak istediğin tuşa bas..."
+        })
+        root.addView(row2)
+
+        status = label("Tetik tuşu: ${KeyEvent.keyCodeToString(prefs.getInt("trigger", DEFAULT_TRIGGER))}")
+        root.addView(status)
+        setContentView(root)
+    }
+
+    private fun openStudio() {
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+        } catch (e: Exception) {
+            status.text = "Tarayıcı yok. Telefondan aç: aistudio.google.com/apikey"
+        }
+    }
+
+    private fun paste() {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        val t = cm.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+        if (t.isNullOrEmpty()) Toast.makeText(this, "Pano boş", Toast.LENGTH_SHORT).show()
+        else keyField.setText(t)
+    }
+
+    private fun save() {
+        prefs.edit()
+            .putString("key", keyField.text.toString().trim())
+            .putString("model", modelField.text.toString().trim())
+            .putString("lang", langField.text.toString().trim().ifEmpty { "tr" })
+            .apply()
+        Toast.makeText(this, "Kaydedildi", Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (learning && keyCode != KeyEvent.KEYCODE_BACK) {
+            learning = false
+            prefs.edit().putInt("trigger", keyCode).apply()
+            status.text = "Tetik tuşu: ${KeyEvent.keyCodeToString(keyCode)}"
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    companion object {
+        const val DEFAULT_MODEL = "gemini-3.5-live-translate-preview"
+        const val DEFAULT_TRIGGER = KeyEvent.KEYCODE_MENU
+    }
+}
+__EOF_8__
+cat > "app/src/main/java/com/example/miboxgemini/ControlService.kt" <<'__EOF_9__'
+package com.example.miboxgemini
+
+import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.media.*
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.*
+import android.view.accessibility.AccessibilityEvent
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import okhttp3.*
+import okio.ByteString
+import org.json.JSONObject
+
+class ControlService : AccessibilityService() {
+    private lateinit var wm: WindowManager
+    private lateinit var audio: AudioManager
+    private val ui = Handler(Looper.getMainLooper())
+    private var panel: View? = null
+    private var micBtn: Button? = null
+    private var langBtn: Button? = null
+    private var subtitle: TextView? = null
+    private var subText = ""
+    private val client = OkHttpClient()
+    private var ws: WebSocket? = null
+    private var recorder: AudioRecord? = null
+    private var track: AudioTrack? = null
+    @Volatile private var micOn = false
+    private val langs = listOf("tr", "en", "de", "fr", "es", "ar", "ru", "it")
+
+    override fun onServiceConnected() {
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    }
+
+    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+    override fun onInterrupt() {}
+    override fun onDestroy() { hide(); stopLive(); super.onDestroy() }
+
+    private fun prefs() = getSharedPreferences("cfg", MODE_PRIVATE)
+
+    override fun onKeyEvent(e: KeyEvent): Boolean {
+        if (e.keyCode == prefs().getInt("trigger", MainActivity.DEFAULT_TRIGGER)) {
+            if (e.action == KeyEvent.ACTION_UP) if (panel == null) show() else hide()
+            return true
+        }
+        return false
+    }
+
+    private fun show() {
+        val root = object : LinearLayout(this) {
+            override fun dispatchKeyEvent(ev: KeyEvent): Boolean {
+                if (ev.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (ev.action == KeyEvent.ACTION_UP) hide()
+                    return true
+                }
+                return super.dispatchKeyEvent(ev)
+            }
+        }.apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#E6202020"))
+            setPadding(30, 20, 30, 20)
+        }
+        subtitle = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 20f; maxLines = 3
+            text = subText
+        }
+        root.addView(subtitle)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        root.addView(row)
+        fun add(t: String, a: () -> Unit): Button {
+            val b = Button(this).apply { text = t; isFocusable = true; setOnClickListener { a() } }
+            row.addView(b); return b
+        }
+        val first = add("⏯ Durdur/Başlat") { playPause() }
+        add("🔉 Ses -") { vol(AudioManager.ADJUST_LOWER) }
+        add("🔊 Ses +") { vol(AudioManager.ADJUST_RAISE) }
+        add("🔇 Sessiz") { vol(AudioManager.ADJUST_TOGGLE_MUTE) }
+        micBtn = add(if (ws == null) "🌐 Çeviriyi başlat" else "🌐 Çeviriyi durdur") { toggleLive() }
+        langBtn = add("Dil: ${prefs().getString("lang", "tr")}") { nextLang() }
+        add("✕ Paneli gizle") { hide() }
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply { gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL; y = 40 }
+        wm.addView(root, lp)
+        panel = root
+        first.requestFocus()
+    }
+
+    private fun hide() {
+        panel?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        panel = null; micBtn = null; langBtn = null; subtitle = null
+    }
+
+    private fun nextLang() {
+        val cur = prefs().getString("lang", "tr")
+        val n = langs[(langs.indexOf(cur) + 1) % langs.size]
+        prefs().edit().putString("lang", n).apply()
+        langBtn?.text = "Dil: $n"
+        if (ws != null) { stopLive(); startLive() }
+    }
+
+    private fun playPause() {
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+        audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE))
+    }
+
+    private fun vol(dir: Int) =
+        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, dir, AudioManager.FLAG_SHOW_UI)
+
+    private fun toggleLive() { if (ws == null) startLive() else stopLive() }
+
+    private fun startLive() {
+        val p = prefs()
+        val key = p.getString("key", "") ?: ""
+        val model = p.getString("model", MainActivity.DEFAULT_MODEL)!!
+        val lang = p.getString("lang", "tr")!!
+        if (key.isBlank()) { toast("Önce API anahtarını gir"); return }
+        micBtn?.text = "🌐 Bağlanıyor..."
+        val url = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=$key"
+        ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+            override fun onOpen(w: WebSocket, r: Response) { w.send(setupJson(model, lang)) }
+            override fun onMessage(w: WebSocket, text: String) = handle(text)
+            override fun onMessage(w: WebSocket, bytes: ByteString) = handle(bytes.utf8())
+            override fun onFailure(w: WebSocket, t: Throwable, r: Response?) {
+                toast("Bağlantı hatası: ${t.message}"); stopLive()
+            }
+            override fun onClosed(w: WebSocket, code: Int, reason: String) { stopLive() }
+        })
+    }
+
+    private fun setupJson(model: String, lang: String) = JSONObject(
+        """{"setup":{"model":"models/$model","generationConfig":{
+            "responseModalities":["AUDIO"],
+            "inputAudioTranscription":{},
+            "outputAudioTranscription":{},
+            "translationConfig":{"targetLanguageCode":"$lang","echoTargetLanguage":false}}}}"""
+    ).toString()
+
+    private fun handle(text: String) {
+        val j = JSONObject(text)
+        if (j.has("setupComplete")) { startMic(); return }
+        val sc = j.optJSONObject("serverContent") ?: return
+        sc.optJSONObject("outputTranscription")?.optString("text")?.let { t ->
+            if (t.isNotEmpty()) ui.post {
+                subText = (subText + t).takeLast(160)
+                subtitle?.text = subText
+            }
+        }
+        sc.optJSONObject("modelTurn")?.optJSONArray("parts")?.let { parts ->
+            for (i in 0 until parts.length()) {
+                parts.getJSONObject(i).optJSONObject("inlineData")?.optString("data")?.let { d ->
+                    if (d.isNotEmpty()) Base64.decode(d, Base64.DEFAULT).let { track?.write(it, 0, it.size) }
+                }
+            }
+        }
+    }
+
+    private fun startMic() {
+        val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        recorder = AudioRecord(MediaRecorder.AudioSource.MIC, 16000,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 6400))
+        if (recorder?.state != AudioRecord.STATE_INITIALIZED) {
+            toast("Mikrofon açılamadı (izin verildi mi?)"); stopLive(); return
+        }
+        track = AudioTrack.Builder()
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setAudioFormat(AudioFormat.Builder().setSampleRate(24000)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setBufferSizeInBytes(48000).build().also { it.play() }
+        micOn = true
+        recorder?.startRecording()
+        ui.post { micBtn?.text = "🌐 Çeviriyi durdur" }
+        Thread {
+            val buf = ByteArray(3200)
+            while (micOn) {
+                val n = recorder?.read(buf, 0, buf.size) ?: break
+                if (n > 0) {
+                    val msg = JSONObject().put("realtimeInput", JSONObject().put("audio", JSONObject()
+                        .put("data", Base64.encodeToString(buf, 0, n, Base64.NO_WRAP))
+                        .put("mimeType", "audio/pcm;rate=16000")))
+                    ws?.send(msg.toString())
+                }
+            }
+        }.start()
+    }
+
+    private fun stopLive() {
+        micOn = false
+        try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
+        try { track?.stop(); track?.release() } catch (_: Exception) {}
+        recorder = null; track = null
+        ws?.close(1000, null); ws = null
+        ui.post { micBtn?.text = "🌐 Çeviriyi başlat" }
+    }
+
+    private fun toast(m: String) = ui.post { Toast.makeText(this, m, Toast.LENGTH_LONG).show() }
+}
+__EOF_9__
+echo "Tamam. Şimdi: git add . && git commit -m ceviri && git push"
